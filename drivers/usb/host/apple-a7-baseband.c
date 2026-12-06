@@ -29,6 +29,7 @@
 #include <linux/io.h>
 #include <linux/irqdomain.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
@@ -126,6 +127,12 @@ static bool power_touched, ldo_touched, radio_touched, host_touched, phy_touched
 static bool ehci_valid;
 static u32 phy_control_before, phy_cfg_before;
 
+/* What the last relink did. */
+static DEFINE_MUTEX(relink_lock);
+static int relink_count, relink_result = -EAGAIN;
+static const char *relink_step = "none";
+static u32 relink_ready_before, relink_ready_ms, relink_phy;
+
 static const char *const pin_names[] = {
 	"host-ready", "device-ready", "radio-on", "reset", "reset-detect",
 };
@@ -180,6 +187,11 @@ static int status_get(char *buf, const struct kernel_param *unused)
 			 device_ready_before, device_ready_seen, device_ready_ms,
 			 enumerate_result, radio_vid, radio_pid, radio_speed,
 			 retained, stuck, pmu_power_after, pmu_ldo_after);
+	len += scnprintf(buf + len, PAGE_SIZE - len,
+			 "relink_count=%d\nrelink_result=%d\nrelink_step=%s\n"
+			 "relink_ready_before=%u\nrelink_ready_ms=%u\nrelink_phy=%08x\n",
+			 relink_count, relink_result, relink_step, relink_ready_before,
+			 relink_ready_ms, relink_phy);
 	return ports_get(buf, len, "live_ports", live_ports);
 }
 static const struct kernel_param_ops status_ops = { .get = status_get };
@@ -388,6 +400,17 @@ static u32 pin(u32 n)
 	return readl(gpio + n * 4);
 }
 
+/* AppleUSBHSIC's PHY bring-up, with the node's cfg. */
+static void phy_start(void)
+{
+	writel(readl(phy) | 3, phy);
+	writel(bb.phy_config, phy + 8);
+	writel(readl(phy) & ~0x26U, phy);
+	udelay(20);
+	writel(readl(phy) & ~1U, phy);
+	udelay(1000);
+}
+
 /* radio_on as iBoot leaves it or as a power-down released it: an input,
  * reading high, every other field as measured.
  */
@@ -555,12 +578,7 @@ static int power_up(void)
 	phy_control_before = readl(phy);
 	phy_cfg_before = readl(phy + 8);
 	phy_touched = true;
-	writel(readl(phy) | 3, phy);
-	writel(bb.phy_config, phy + 8);
-	writel(readl(phy) & ~0x26U, phy);
-	udelay(20);
-	writel(readl(phy) & ~1U, phy);
-	udelay(1000);
+	phy_start();
 	phy_running = readl(phy);
 	phy_cfg_running = readl(phy + 8);
 
@@ -606,6 +624,74 @@ static int power_up(void)
 		bb.name, radio_vid, radio_pid, bb.port);
 	return 0;
 }
+
+/* When the baseband changes boot stage (its ROM starting sbl1), it restarts
+ * its end of the HSIC link and raises DEVICE_READY, and the old device stops
+ * answering. Take the link down and up again from the host side: the HCD
+ * halted and removed, HOST_READY low and the PHY off for off_ms, then the
+ * PHY bring-up, HOST_READY, up to 500 ms for DEVICE_READY and a fresh HCD.
+ */
+static int relink(unsigned int off_ms)
+{
+	int ret, i;
+
+	relink_step = "state";
+	if (!retained || stuck || !ehci_valid)
+		return -EINVAL;
+	relink_count++;
+	relink_ready_before = pin(bb.device_ready) & 1;
+	relink_step = "hcd_finish";
+	if (!hcd_finish(ehci, ehci_initial)) {
+		stuck = true;
+		return -EIO;
+	}
+	relink_step = "link_down";
+	gpiod_set_raw_value_cansleep(host_ready_d, 0);
+	writel(readl(phy) | 7, phy);
+	msleep(off_ms);
+	relink_step = "phy";
+	phy_start();
+	relink_phy = readl(phy);
+	relink_step = "host_ready";
+	gpiod_set_raw_value_cansleep(host_ready_d, 1);
+	for (i = 0; i < 100; i++) {
+		if (pin(bb.device_ready) & 1)
+			break;
+		usleep_range(5000, 6000);
+	}
+	relink_ready_ms = i * 5;
+	pr_info(DRV_NAME ": %s: relink %d: DEVICE_READY %u before, %s after %u ms; PHY %08x\n",
+		bb.name, relink_count, relink_ready_before, i < 100 ? "high" : "low",
+		relink_ready_ms, relink_phy);
+	relink_step = "hcd_prepare";
+	radio_vid = radio_pid = radio_speed = 0;
+	ret = hcd_prepare(pdev, ehci);
+	if (ret)
+		return ret;
+	relink_step = "enumerate";
+	ret = hcd_enumerate(ehci);
+	relink_step = ret ? "enumerate failed" : "enumerated";
+	pr_info(DRV_NAME ": %s: relink %d: %s %04x:%04x (%d)\n", bb.name,
+		relink_count, relink_step, radio_vid, radio_pid, ret);
+	return ret;
+}
+
+static int relink_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int off_ms;
+	int ret = kstrtouint(val, 0, &off_ms);
+
+	if (ret)
+		return ret;
+	if (off_ms > 5000)
+		return -ERANGE;
+	mutex_lock(&relink_lock);
+	relink_result = relink(off_ms);
+	mutex_unlock(&relink_lock);
+	return 0;
+}
+static const struct kernel_param_ops relink_ops = { .set = relink_set };
+module_param_cb(relink, &relink_ops, NULL, 0200);
 
 static int __init baseband_init(void)
 {
@@ -686,6 +772,7 @@ out:
 
 static void __exit baseband_exit(void)
 {
+	mutex_lock(&relink_lock);
 	if (retained)
 		power_down();
 	if (stuck)
@@ -700,6 +787,7 @@ static void __exit baseband_exit(void)
 		iounmap(pmgr);
 	of_node_put(bb.phy_np);
 	of_node_put(bb.pmu_np);
+	mutex_unlock(&relink_lock);
 }
 
 module_init(baseband_init);
