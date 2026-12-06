@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/usb/apple,s5l8960x-hsic-baseband.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple A7 HSIC baseband
+
+maintainers:
+  - Henrik Klee <henrik@goat-code.com>
+
+description: |
+  The Apple A7 (S5L8960X) iPhone 5s has a Qualcomm MDM9615 baseband
+  (cellular and GNSS) on an HSIC link: an EHCI root port behind its own HSIC
+  PHY. The node describes that wiring, as Apple's device tree does in
+  /arm-io/usb-complex/usb-ehci0/hsic-baseband and /baseband, for the driver
+  that owns the baseband's power, reset and radio-on pins, HOST_READY, the
+  PHY and the EHCI port. The modem's firmware is on its own flash.
+
+properties:
+  compatible:
+    const: apple,s5l8960x-hsic-baseband
+
+  reg:
+    items:
+      - description: HSIC PHY control (+0) and configuration (+8)
+      - description: EHCI controller the baseband is attached to
+
+  reg-names:
+    items:
+      - const: phy
+      - const: ehci
+
+  interrupts:
+    maxItems: 1
+    description: The EHCI controller's interrupt
+
+  power-domains:
+    maxItems: 1
+    description:
+      The HSIC PHY power state; its parent is the EHCI controller's.
+
+  apple,ehci-port:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    description: The EHCI root port of the baseband
+
+  apple,phy-config:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      The HSIC PHY configuration word (+8), the ADT hsic-baseband node's cfg.
+
+  apple,pmu-power:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    items:
+      - items:
+          - description: The PMIC whose GPIO powers the baseband
+          - description: That PMIC GPIO line (0 to 15)
+            maximum: 15
+    description: The baseband's power switch, the ADT's function-bb_on.
+
+  apple,pmu-ldo:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    items:
+      - items:
+          - description: The PMIC whose GPIO enables the baseband's regulator
+          - description: That PMIC GPIO line (0 to 15)
+            maximum: 15
+    description: The baseband's regulator enable, the ADT's function-bb_ldo.
+
+  host-ready-gpios:
+    maxItems: 1
+    description: HOST_READY, driven by the host
+
+  device-ready-gpios:
+    maxItems: 1
+    description: DEVICE_READY, driven by the baseband
+
+  radio-on-gpios:
+    maxItems: 1
+    description: The baseband's power-on input, pulsed to start it
+
+  reset-gpios:
+    maxItems: 1
+    description: The baseband's reset
+
+  reset-detect-gpios:
+    maxItems: 1
+    description: The baseband's reset indication, low while it is in reset
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - power-domains
+  - apple,ehci-port
+  - apple,phy-config
+  - apple,pmu-power
+  - host-ready-gpios
+  - device-ready-gpios
+  - radio-on-gpios
+  - reset-gpios
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/interrupt-controller/apple-aic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        baseband@20c000050 {
+            compatible = "apple,s5l8960x-hsic-baseband";
+            reg = <0x2 0x0c000050 0x0 0x10>, <0x2 0x0c200000 0x0 0x10000>;
+            reg-names = "phy", "ehci";
+            interrupt-parent = <&aic>;
+            interrupts = <AIC_IRQ 163 IRQ_TYPE_LEVEL_HIGH>;
+            power-domains = <&ps_hsic1_phy>;
+            apple,ehci-port = <3>;
+            apple,phy-config = <0x1f7>;
+            apple,pmu-power = <&pmu 2>;
+            apple,pmu-ldo = <&pmu 14>;
+            host-ready-gpios = <&pinctrl 163 GPIO_ACTIVE_HIGH>;
+            device-ready-gpios = <&pinctrl 164 GPIO_ACTIVE_HIGH>;
+            radio-on-gpios = <&pinctrl 111 GPIO_ACTIVE_LOW>;
+            reset-gpios = <&pinctrl 10 GPIO_ACTIVE_LOW>;
+            reset-detect-gpios = <&pinctrl 104 GPIO_ACTIVE_LOW>;
+        };
+    };
