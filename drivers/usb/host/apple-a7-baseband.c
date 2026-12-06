@@ -6,22 +6,39 @@
  * after the N51 ADT. iOS 12's AppleBasebandN41 powers it on with bb_on
  * (PMU GPIO 2) high, then a radio_on low pulse of the ADT's config[1]
  * (500 ms) with bb_rst released, and AppleUSBHSIC raises HOST_READY and
- * waits up to 500 ms for DEVICE_READY before the HSIC PHY (+0 |= 3,
+ * waits up to 500 ms for DEVICE_READY around the HSIC PHY (+0 |= 3,
  * +8 = cfg, +0 &= ~0x26, 20 us, +0 &= ~1, 1 ms) and the EHCI port reset.
  * The modem should then enumerate as 05c6:9033.
  *
- * This first stage only observes: it reads the baseband's pins, its PMU
- * GPIO registers and the power-domain states, and the HSIC PHY and EHCI
- * registers only when their domains are already on. It writes nothing. Its
- * readings are the baseline the power-on stage is gated on, as
- * apple-a7-wlan is on the iPad Air's.
+ * Loaded alone, the module only observes: it reads the baseband's pins, its
+ * PMU GPIO registers and the power-domain states, and the HSIC PHY and EHCI
+ * registers only when their domains are already on. With power_on=1 it then
+ * powers the baseband up, but only from the exact state measured on an N51
+ * (2026-12-06), as apple-a7-wlan does from the iPad Air's: a board that
+ * differs is logged and nothing is written. A baseband that does not
+ * enumerate is powered down again, every step undone in reverse.
  */
+#include <linux/delay.h>
+#include <linux/device.h>
+#include <linux/dma-direct.h>
+#include <linux/dma-mapping.h>
+#include <linux/gpio/consumer.h>
+#include <linux/gpio/driver.h>
+#include <linux/gpio/machine.h>
 #include <linux/i2c.h>
 #include <linux/io.h>
+#include <linux/irqdomain.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_device.h>
+#include <linux/platform_device.h>
+#include <linux/pm_domain.h>
+#include <linux/pm_runtime.h>
 #include <linux/regmap.h>
+#include <linux/usb.h>
+#include <linux/usb/hcd.h>
+#include "ehci.h"
 
 #define DRV_NAME "apple-a7-baseband"
 #define PMGR_BASE 0x20e000000ULL
@@ -29,10 +46,26 @@
 #define PMU_GPIO_BASE 0x400
 #define PMU_GPIO_LINES 16
 
+/* Measured on an N51 at boot (2026-12-06), the baseband off: the state the
+ * power-on below was written from.
+ */
+#define N51_PMU_POWER 0x09		/* bb_on: output, low */
+#define N51_PMU_LDO 0x01		/* bb_ldo: not driven */
+#define N51_HOST_READY 0x00072a02	/* output, low */
+#define N51_RADIO_ON 0x00072a01		/* input, pulled high: released */
+/* The D2045 GPIO word apple-a7-wlan writes to release the 5s Wi-Fi reset:
+ * output, high.
+ */
+#define PMU_OUTPUT_HIGH 0x0b
+#define EHCI_CAPLENGTH 0x01000010
+
 struct a7_baseband {
 	const char *name;
 	u64 phy_base, ehci_base;
+	u32 ehci_irq;
 	u32 port, phy_config;
+	u16 usb_pid;			/* unused: no boot ROM query */
+	struct device_node *phy_np;	/* the HSIC PHY power state */
 	u32 phy_domain_reg, host_domain_reg;
 	struct device_node *pmu_np;
 	u32 pmu_power_reg, pmu_ldo_reg;
@@ -40,8 +73,21 @@ struct a7_baseband {
 };
 
 static struct a7_baseband bb;
+static const struct a7_baseband *board = &bb;
 
-/* What stage 1 saw. */
+/* The USB core needs a real bound driver for the HCD's device. */
+static int consumer_probe(struct platform_device *pdev) { return 0; }
+static struct platform_driver consumer_driver = {
+	.probe = consumer_probe,
+	.driver = { .name = DRV_NAME, .owner = THIS_MODULE },
+};
+
+#include "apple-a7-wlan-hcd.h"
+
+static bool power_on;
+module_param(power_on, bool, 0400);
+
+/* What the observation saw. */
 static int result = -EAGAIN;
 static u32 phy_domain, host_domain;
 static u32 pin_cfg[5];
@@ -50,11 +96,45 @@ static int pmu_result = -EAGAIN;
 static bool domains_on;
 static u32 phy_control, phy_cfg;
 static u32 ehci_caps[3], ehci_cmd, ehci_sts, ehci_cfgflag, portsc[4];
-static unsigned int n_ports;
+
+/* What the power-on did. */
+static int power_result = -EAGAIN;
+static const char *power_step = "not requested";
+static u32 pmu_power_on, pmu_ldo_on, pmu_power_after, pmu_ldo_after;
+static bool alive;
+static u32 alive_ms, reset_after, reset_detect_after;
+static bool device_ready_seen;
+static u32 device_ready_before, device_ready_ms;
+static u32 domains_active[2], phy_running, phy_cfg_running;
+static u32 ehci_initial[7];
+static bool retained, stuck;
+
+static struct platform_device *pdev;
+static struct of_phandle_args domain_spec = { .args_count = 0 };
+static struct device *pmic;
+static struct regmap *pmu_map;
+static struct gpio_device *gdev;
+static struct gpio_desc *host_ready_d, *radio_on_d;
+static void __iomem *pmgr, *gpio, *phy, *ehci;
+static bool attached, pm_enabled, resumed, consumer_registered, lookup_installed;
+static bool power_touched, ldo_touched, radio_touched, host_touched, phy_touched;
+static bool ehci_valid;
+static u32 phy_control_before, phy_cfg_before;
 
 static const char *const pin_names[] = {
 	"host-ready", "device-ready", "radio-on", "reset", "reset-detect",
 };
+
+static int ports_get(char *buf, int len, const char *name, const u32 *ports)
+{
+	unsigned int i, n = max(n_ports, 3U);
+
+	len += scnprintf(buf + len, PAGE_SIZE - len, "%s=", name);
+	for (i = 0; i < n && i < HCS_N_PORTS_MAX; i++)
+		len += scnprintf(buf + len, PAGE_SIZE - len, "%s%08x",
+				 i ? "," : "", ports[i]);
+	return len + scnprintf(buf + len, PAGE_SIZE - len, "\n");
+}
 
 static int status_get(char *buf, const struct kernel_param *unused)
 {
@@ -80,7 +160,22 @@ static int status_get(char *buf, const struct kernel_param *unused)
 			len += scnprintf(buf + len, PAGE_SIZE - len, "port%d=%08x\n",
 					 i + 1, portsc[i]);
 	}
-	return len;
+	len += scnprintf(buf + len, PAGE_SIZE - len,
+			 "power_on=%u\npower_result=%d\npower_step=%s\n"
+			 "pmu_power_on=%02x\npmu_ldo_on=%02x\n"
+			 "alive=%u\nalive_ms=%u\nreset_after=%08x\nreset_detect_after=%08x\n"
+			 "domains_active=%08x,%08x\nphy_before=%08x,%08x\nphy_running=%08x,%08x\n"
+			 "device_ready_before=%08x\ndevice_ready_seen=%u\ndevice_ready_ms=%u\n"
+			 "enumerate_result=%d\nusb_id=%04x:%04x\nusb_speed=%u\n"
+			 "retained=%u\nstuck=%u\npmu_power_after=%02x\npmu_ldo_after=%02x\n",
+			 power_on, power_result, power_step, pmu_power_on, pmu_ldo_on,
+			 alive, alive_ms, reset_after, reset_detect_after,
+			 domains_active[0], domains_active[1], phy_control_before,
+			 phy_cfg_before, phy_running, phy_cfg_running,
+			 device_ready_before, device_ready_seen, device_ready_ms,
+			 enumerate_result, radio_vid, radio_pid, radio_speed,
+			 retained, stuck, pmu_power_after, pmu_ldo_after);
+	return ports_get(buf, len, "live_ports", live_ports);
 }
 static const struct kernel_param_ops status_ops = { .get = status_get };
 module_param_cb(status, &status_ops, NULL, 0400);
@@ -136,8 +231,9 @@ static int bb_domain_reg(struct device_node *domain, u32 *reg)
 
 static int bb_from_dt(void)
 {
-	struct device_node *node, *phy_np = NULL, *host_np = NULL;
+	struct device_node *node, *host_np = NULL;
 	struct resource phy_res, ehci_res;
+	u32 cell[2];
 	int ret = -ENODEV;
 
 	node = of_find_compatible_node(NULL, NULL, "apple,s5l8960x-hsic-baseband");
@@ -147,6 +243,7 @@ static int bb_from_dt(void)
 	    of_address_to_resource(node, 0, &phy_res) ||
 	    of_address_to_resource(node, 1, &ehci_res) ||
 	    resource_size(&phy_res) < 0x10 || resource_size(&ehci_res) < 0x10000 ||
+	    of_property_read_u32_array(node, "interrupts", cell, 2) || cell[0] != 0 ||
 	    of_property_read_u32(node, "apple,ehci-port", &bb.port) ||
 	    of_property_read_u32(node, "apple,phy-config", &bb.phy_config) ||
 	    bb_pmu_line(node, "apple,pmu-power", &bb.pmu_power_reg) ||
@@ -158,17 +255,17 @@ static int bb_from_dt(void)
 	    bb_pin(node, "reset-detect-gpios", &bb.reset_detect))
 		goto out;
 	/* The HSIC PHY power state; its parent is the EHCI's USB2HOST one. */
-	phy_np = of_parse_phandle(node, "power-domains", 0);
-	host_np = phy_np ? of_parse_phandle(phy_np, "power-domains", 0) : NULL;
-	if (bb_domain_reg(phy_np, &bb.phy_domain_reg) ||
+	bb.phy_np = of_parse_phandle(node, "power-domains", 0);
+	host_np = bb.phy_np ? of_parse_phandle(bb.phy_np, "power-domains", 0) : NULL;
+	if (bb_domain_reg(bb.phy_np, &bb.phy_domain_reg) ||
 	    bb_domain_reg(host_np, &bb.host_domain_reg))
 		goto out;
+	bb.ehci_irq = cell[1];
 	bb.phy_base = phy_res.start;
 	bb.ehci_base = ehci_res.start;
 	ret = 0;
 out:
 	of_node_put(host_np);
-	of_node_put(phy_np);
 	of_node_put(node);
 	return ret;
 }
@@ -180,23 +277,32 @@ static int exact_pmic(struct device *dev, const void *expected)
 	return client && dev->of_node == expected;
 }
 
-/* Reads only, past the regmap cache: the PMU's own values. */
-static int read_pmu(void)
+static int acquire_pmu(void)
 {
-	struct device *pmic = bus_find_device(&i2c_bus_type, NULL, bb.pmu_np, exact_pmic);
-	struct regmap *map;
-	int ret;
-
+	pmic = bus_find_device(&i2c_bus_type, NULL, bb.pmu_np, exact_pmic);
 	if (!pmic)
 		return -ENODEV;
-	map = dev_get_regmap(pmic, NULL);
-	if (!pmic->driver || !map || regmap_get_val_bytes(map) != 1)
-		ret = -ENODEV;
-	else
-		ret = regmap_read_bypassed(map, bb.pmu_power_reg, &pmu_power) ?:
-		      regmap_read_bypassed(map, bb.pmu_ldo_reg, &pmu_ldo);
-	put_device(pmic);
-	return ret;
+	pmu_map = dev_get_regmap(pmic, NULL);
+	if (!pmic->driver || !pmu_map || regmap_get_val_bytes(pmu_map) != 1)
+		return -ENODEV;
+	return 0;
+}
+
+/* Reads only, past the regmap cache: the PMU's own values. */
+static int read_pmu(u32 *power, u32 *ldo)
+{
+	return regmap_read_bypassed(pmu_map, bb.pmu_power_reg, power) ?:
+	       regmap_read_bypassed(pmu_map, bb.pmu_ldo_reg, ldo);
+}
+
+/* Write a PMU GPIO word and read it back from the PMU itself. */
+static int write_pmu(u32 reg, u32 value, u32 *seen)
+{
+	int ret = regmap_write(pmu_map, reg, value);
+
+	if (!ret)
+		ret = regmap_read_bypassed(pmu_map, reg, seen);
+	return ret ?: (*seen == value ? 0 : -EIO);
 }
 
 /* The PMGR's request and actual state nibbles: both 0xf when on. */
@@ -205,9 +311,289 @@ static bool domain_on(u32 state)
 	return (state & 15) == 15 && ((state >> 4) & 15) == 15;
 }
 
+/* As apple-a7-wlan: fully on, or clock-gated under auto-PM. */
+static bool domain_ready(u32 state)
+{
+	u32 actual = (state >> 4) & 15;
+
+	return (state & 15) == 15 &&
+	       (actual == 15 || ((state & (1U << 28)) && actual == 4));
+}
+
+static void ehci_state(void __iomem *base, u32 *values)
+{
+	static const u32 offsets[] = {0, 4, 8, 0x14, 0x18, 0x40, 0x4c};
+	int i;
+
+	for (i = 0; i < 7; i++)
+		values[i] = readl(base + 0x10 + offsets[i]);
+}
+
+static struct gpiod_lookup_table bb_lookup = {
+	.dev_id = DRV_NAME,
+	.table = {
+		{ .chip_hwnum = 0, .con_id = "host-ready", .flags = GPIO_ACTIVE_HIGH },
+		{ .chip_hwnum = 0, .con_id = "radio-on", .flags = GPIO_ACTIVE_HIGH },
+		{ }
+	}
+};
+
+static int acquire_pins(struct device *dev)
+{
+	struct device_node *node = of_find_node_by_path("/soc/pinctrl@20e300000");
+	const char *label;
+
+	if (!node)
+		return -ENODEV;
+	gdev = gpio_device_find_by_fwnode(of_fwnode_handle(node));
+	of_node_put(node);
+	if (IS_ERR_OR_NULL(gdev)) {
+		gdev = NULL;
+		return -ENODEV;
+	}
+	label = gpio_device_get_label(gdev);
+	if (!label)
+		return -ENODEV;
+	bb_lookup.table[0].key = label;
+	bb_lookup.table[0].chip_hwnum = bb.host_ready;
+	bb_lookup.table[1].key = label;
+	bb_lookup.table[1].chip_hwnum = bb.radio_on;
+	gpiod_add_lookup_table(&bb_lookup);
+	lookup_installed = true;
+	/* As they are: HOST_READY is already an output, radio_on an input. */
+	host_ready_d = gpiod_get(dev, "host-ready", GPIOD_ASIS);
+	if (IS_ERR(host_ready_d)) {
+		int ret = PTR_ERR(host_ready_d);
+
+		host_ready_d = NULL;
+		return ret;
+	}
+	radio_on_d = gpiod_get(dev, "radio-on", GPIOD_ASIS);
+	if (IS_ERR(radio_on_d)) {
+		int ret = PTR_ERR(radio_on_d);
+
+		radio_on_d = NULL;
+		return ret;
+	}
+	return 0;
+}
+
+static u32 pin(u32 n)
+{
+	return readl(gpio + n * 4);
+}
+
+/* Undo the power-on in reverse. Anything that cannot be undone safely
+ * (a controller that will not halt) is kept until reboot.
+ */
+static void power_down(void)
+{
+	if (ehci_valid && !hcd_finish(ehci, ehci_initial)) {
+		pr_err(DRV_NAME ": the EHCI controller did not halt; keeping it, the PHY and the baseband powered until reboot\n");
+		stuck = true;
+		return;
+	}
+	if (host_touched)
+		gpiod_set_raw_value_cansleep(host_ready_d, 0);
+	if (phy_touched) {
+		writel(phy_cfg_before, phy + 8);
+		writel(phy_control_before, phy);
+	}
+	if (resumed && pm_runtime_put_sync_suspend(&pdev->dev) < 0) {
+		pr_err(DRV_NAME ": the HSIC power domains did not go off; keeping them until reboot\n");
+		stuck = true;
+		return;
+	}
+	if (pm_enabled)
+		pm_runtime_disable(&pdev->dev);
+	if (attached && pm_genpd_remove_device(&pdev->dev)) {
+		stuck = true;
+		return;
+	}
+	if (pdev)
+		platform_device_unregister(pdev);
+	pdev = NULL;
+	if (consumer_registered)
+		platform_driver_unregister(&consumer_driver);
+	consumer_registered = false;
+	if (radio_touched)
+		gpiod_direction_input(radio_on_d);
+	/* As AppleBasebandN41's power cycle: the regulator first, then bb_on. */
+	if (ldo_touched) {
+		regmap_write(pmu_map, bb.pmu_ldo_reg, pmu_ldo);
+		msleep(100);
+	}
+	if (power_touched)
+		regmap_write(pmu_map, bb.pmu_power_reg, pmu_power);
+	if (pmu_map)
+		read_pmu(&pmu_power_after, &pmu_ldo_after);
+	if (radio_on_d)
+		gpiod_put(radio_on_d);
+	if (host_ready_d)
+		gpiod_put(host_ready_d);
+	radio_on_d = host_ready_d = NULL;
+	if (lookup_installed)
+		gpiod_remove_lookup_table(&bb_lookup);
+	lookup_installed = false;
+	if (gdev)
+		gpio_device_put(gdev);
+	gdev = NULL;
+	if (pmic)
+		put_device(pmic);
+	pmic = NULL;
+	pmu_map = NULL;
+	retained = false;
+}
+
+static int power_up(void)
+{
+	int ret, i;
+
+	power_step = "gate";
+	if (domains_on || pmu_result || pmu_power != N51_PMU_POWER ||
+	    pmu_ldo != N51_PMU_LDO || pin_cfg[0] != N51_HOST_READY ||
+	    pin_cfg[2] != N51_RADIO_ON) {
+		pr_warn(DRV_NAME ": %s differs from the N51 baseline (domains %u, PMU %02x/%02x, HOST_READY %08x, radio_on %08x); writing nothing\n",
+			bb.name, domains_on, pmu_power, pmu_ldo, pin_cfg[0], pin_cfg[2]);
+		return -EPROTO;
+	}
+	phy = ioremap(bb.phy_base, 0x10);
+	ehci = ioremap(bb.ehci_base, 0x10000);
+	if (!phy || !ehci)
+		return -ENOMEM;
+
+	power_step = "device";
+	pdev = platform_device_register_simple(DRV_NAME, -1, NULL, 0);
+	if (IS_ERR(pdev)) {
+		ret = PTR_ERR(pdev);
+		pdev = NULL;
+		return ret;
+	}
+	ret = acquire_pmu() ?: acquire_pins(&pdev->dev);
+	if (ret)
+		return ret;
+
+	/* bb_on, then the regulator iOS's userland turns on for USB. */
+	power_step = "bb_on";
+	power_touched = true;
+	ret = write_pmu(bb.pmu_power_reg, PMU_OUTPUT_HIGH, &pmu_power_on);
+	if (ret)
+		return ret;
+	power_step = "bb_ldo";
+	ldo_touched = true;
+	ret = write_pmu(bb.pmu_ldo_reg, PMU_OUTPUT_HIGH, &pmu_ldo_on);
+	if (ret)
+		return ret;
+	msleep(100);
+
+	/* radio_on: low for config[1] (500 ms), then released. */
+	power_step = "radio_on";
+	radio_touched = true;
+	ret = gpiod_direction_output_raw(radio_on_d, 0);
+	if (ret)
+		return ret;
+	msleep(500);
+	ret = gpiod_direction_input(radio_on_d);
+	if (ret)
+		return ret;
+	/* reset_det high is "radio alive" to AppleBasebandN41. */
+	for (i = 0; i < 300; i++) {
+		if (pin(bb.reset_detect) & 1) {
+			alive = true;
+			break;
+		}
+		msleep(10);
+	}
+	alive_ms = i * 10;
+	reset_after = pin(bb.reset);
+	reset_detect_after = pin(bb.reset_detect);
+	device_ready_before = pin(bb.device_ready);
+	pr_info(DRV_NAME ": %s: baseband %s after %u ms (reset %08x, reset_det %08x, DEVICE_READY %08x)\n",
+		bb.name, alive ? "alive" : "not alive", alive_ms, reset_after,
+		reset_detect_after, device_ready_before);
+
+	/* The HSIC PHY and EHCI0 power states, through genpd. */
+	power_step = "domains";
+	domain_spec.np = bb.phy_np;
+	ret = of_genpd_add_device(&domain_spec, &pdev->dev);
+	if (ret)
+		return ret;
+	attached = true;
+	pm_runtime_enable(&pdev->dev);
+	pm_enabled = true;
+	ret = pm_runtime_resume_and_get(&pdev->dev);
+	if (ret < 0)
+		return ret;
+	resumed = true;
+	domains_active[0] = readl(pmgr + bb.phy_domain_reg);
+	domains_active[1] = readl(pmgr + bb.host_domain_reg);
+	if (!domain_ready(domains_active[0]) || !domain_ready(domains_active[1]))
+		return -EIO;
+	ret = platform_driver_register(&consumer_driver);
+	if (ret)
+		return ret;
+	consumer_registered = true;
+
+	/* AppleUSBHSIC's PHY bring-up, with the node's cfg. */
+	power_step = "phy";
+	phy_control_before = readl(phy);
+	phy_cfg_before = readl(phy + 8);
+	phy_touched = true;
+	writel(readl(phy) | 3, phy);
+	writel(bb.phy_config, phy + 8);
+	writel(readl(phy) & ~0x26U, phy);
+	udelay(20);
+	writel(readl(phy) & ~1U, phy);
+	udelay(1000);
+	phy_running = readl(phy);
+	phy_cfg_running = readl(phy + 8);
+
+	power_step = "ehci";
+	for (i = 0; i < 3; i++)
+		ehci_caps[i] = readl(ehci + i * 4);
+	n_ports = HCS_N_PORTS(ehci_caps[1]);
+	if (ehci_caps[0] != EHCI_CAPLENGTH || bb.port < 1 || bb.port > n_ports)
+		return -EPROTO;
+	ehci_state(ehci, ehci_initial);
+	if ((ehci_initial[0] & 3) || !(ehci_initial[1] & 0x1000) || ehci_initial[2])
+		return -EBUSY;
+	ehci_valid = true;
+	ret = hcd_prepare(pdev, ehci);
+	if (ret)
+		return ret;
+
+	/* HOST_READY, and up to 500 ms for the baseband's DEVICE_READY. */
+	power_step = "host_ready";
+	host_touched = true;
+	ret = gpiod_set_raw_value_cansleep(host_ready_d, 1);
+	if (ret)
+		return ret;
+	for (i = 0; i < 100; i++) {
+		if (pin(bb.device_ready) & 1) {
+			device_ready_seen = true;
+			break;
+		}
+		usleep_range(5000, 6000);
+	}
+	device_ready_ms = i * 5;
+	pr_info(DRV_NAME ": %s: DEVICE_READY %s after %u ms; PHY %08x/%08x\n",
+		bb.name, device_ready_seen ? "high" : "still low", device_ready_ms,
+		phy_running, phy_cfg_running);
+
+	power_step = "enumerate";
+	ret = hcd_enumerate(ehci);
+	if (ret)
+		return ret;
+	power_step = "enumerated";
+	retained = true;
+	pr_info(DRV_NAME ": %s: baseband %04x:%04x on EHCI0 port %u; kept powered until the module is removed\n",
+		bb.name, radio_vid, radio_pid, bb.port);
+	return 0;
+}
+
 static int __init baseband_init(void)
 {
-	void __iomem *pmgr = NULL, *gpio = NULL, *phy = NULL, *ehci = NULL;
+	void __iomem *dom = NULL, *ehci_regs = NULL;
 	u32 pins[5];
 	int i;
 
@@ -229,31 +615,35 @@ static int __init baseband_init(void)
 	phy_domain = readl(pmgr + bb.phy_domain_reg);
 	host_domain = readl(pmgr + bb.host_domain_reg);
 	for (i = 0; i < ARRAY_SIZE(pins); i++)
-		pin_cfg[i] = readl(gpio + pins[i] * 4);
-	pmu_result = read_pmu();
+		pin_cfg[i] = pin(pins[i]);
+	pmu_result = acquire_pmu() ?: read_pmu(&pmu_power, &pmu_ldo);
+	if (pmic)
+		put_device(pmic);
+	pmic = NULL;
+	pmu_map = NULL;
 
 	/* The PHY and EHCI registers answer only with their domains on: a read
-	 * of a gated block can stall the bus, so stage 1 never powers one up
-	 * to look and reads them only when something else already has.
+	 * of a gated block can stall the bus, so nothing powers one up just to
+	 * look, and they are read only when something else already has.
 	 */
 	domains_on = domain_on(phy_domain) && domain_on(host_domain);
 	if (domains_on) {
-		phy = ioremap(bb.phy_base, 0x10);
-		ehci = ioremap(bb.ehci_base, 0x100);
-		if (!phy || !ehci) {
+		dom = ioremap(bb.phy_base, 0x10);
+		ehci_regs = ioremap(bb.ehci_base, 0x100);
+		if (!dom || !ehci_regs) {
 			result = -ENOMEM;
 			goto out;
 		}
-		phy_control = readl(phy);
-		phy_cfg = readl(phy + 8);
+		phy_control = readl(dom);
+		phy_cfg = readl(dom + 8);
 		for (i = 0; i < 3; i++)
-			ehci_caps[i] = readl(ehci + i * 4);
-		ehci_cmd = readl(ehci + 0x10);
-		ehci_sts = readl(ehci + 0x14);
-		ehci_cfgflag = readl(ehci + 0x50);
-		n_ports = ehci_caps[1] & 0xf;
+			ehci_caps[i] = readl(ehci_regs + i * 4);
+		ehci_cmd = readl(ehci_regs + 0x10);
+		ehci_sts = readl(ehci_regs + 0x14);
+		ehci_cfgflag = readl(ehci_regs + 0x50);
+		n_ports = HCS_N_PORTS(ehci_caps[1]);
 		for (i = 0; i < n_ports && i < ARRAY_SIZE(portsc); i++)
-			portsc[i] = readl(ehci + 0x54 + i * 4);
+			portsc[i] = readl(ehci_regs + 0x54 + i * 4);
 	}
 	result = 0;
 	pr_info(DRV_NAME ": %s: EHCI %#llx port %u, HSIC PHY %#llx; domains phy=%08x host=%08x; PMU power=%02x ldo=%02x (%d)\n",
@@ -261,7 +651,29 @@ static int __init baseband_init(void)
 		pmu_power, pmu_ldo, pmu_result);
 	pr_info(DRV_NAME ": pins host_ready=%08x device_ready=%08x radio_on=%08x reset=%08x reset_detect=%08x\n",
 		pin_cfg[0], pin_cfg[1], pin_cfg[2], pin_cfg[3], pin_cfg[4]);
+
+	if (power_on) {
+		power_result = power_up();
+		pr_info(DRV_NAME ": %s: power-on %s at step %s (%d)\n", bb.name,
+			power_result ? "failed" : "done", power_step, power_result);
+		if (power_result)
+			power_down();
+	}
 out:
+	if (ehci_regs)
+		iounmap(ehci_regs);
+	if (dom)
+		iounmap(dom);
+	/* Stays loaded, so its status can be read. */
+	return 0;
+}
+
+static void __exit baseband_exit(void)
+{
+	if (retained)
+		power_down();
+	if (stuck)
+		pr_err(DRV_NAME ": unloading with the baseband's owner stuck; reboot to recover\n");
 	if (ehci)
 		iounmap(ehci);
 	if (phy)
@@ -270,12 +682,7 @@ out:
 		iounmap(gpio);
 	if (pmgr)
 		iounmap(pmgr);
-	/* Stays loaded, so its status can be read. */
-	return 0;
-}
-
-static void __exit baseband_exit(void)
-{
+	of_node_put(bb.phy_np);
 	of_node_put(bb.pmu_np);
 }
 
