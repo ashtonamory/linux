@@ -734,6 +734,18 @@ config USB_XEN_HCD
 	  Only needed if the kernel is running in a Xen guest and generic
 	  access to a USB device is needed.
 
+config APPLE_A7_BASEBAND
+	tristate "Apple A7 (S5L8960X) HSIC baseband"
+	depends on ARCH_APPLE && USB_EHCI_HCD && I2C && GPIOLIB && PM_GENERIC_DOMAINS
+	help
+	  Owns the iPhone 5s's Qualcomm MDM9615 baseband (cellular and GNSS)
+	  on the A7's EHCI0 HSIC port: its power, reset and radio-on pins,
+	  HOST_READY and the HSIC PHY. The wiring comes from its
+	  apple,s5l8960x-hsic-baseband device tree node.
+
+	  This stage only reads the baseband's starting state and reports it
+	  in its status parameter; it writes nothing.
+
 config APPLE_A7_WLAN
 	tristate "Apple A7 (S5L8960X) internal HSIC Wi-Fi transport"
 	depends on ARCH_APPLE && USB_EHCI_HCD && I2C && GPIOLIB && PM_GENERIC_DOMAINS
