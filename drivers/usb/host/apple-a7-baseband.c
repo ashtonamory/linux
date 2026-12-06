@@ -132,6 +132,7 @@ static DEFINE_MUTEX(relink_lock);
 static int relink_count, relink_result = -EAGAIN;
 static const char *relink_step = "none";
 static u32 relink_ready_before, relink_ready_ms, relink_phy;
+static int relink_dr_low_ms = -2;
 /* AppleUSBHSIC writes 1 << (port - 1) here for its HSIC ports whenever it
  * powers the controller (the ADT's hsic-enabled).
  */
@@ -196,9 +197,10 @@ static int status_get(char *buf, const struct kernel_param *unused)
 	len += scnprintf(buf + len, PAGE_SIZE - len,
 			 "relink_count=%d\nrelink_result=%d\nrelink_step=%s\n"
 			 "relink_ready_before=%u\nrelink_ready_ms=%u\nrelink_phy=%08x\n"
-			 "hsic_ports=%08x,%08x\n",
+			 "relink_dr_low_ms=%d\nhsic_ports=%08x,%08x\n",
 			 relink_count, relink_result, relink_step, relink_ready_before,
-			 relink_ready_ms, relink_phy, hsic_ports_before, hsic_ports_after);
+			 relink_ready_ms, relink_phy, relink_dr_low_ms, hsic_ports_before,
+			 hsic_ports_after);
 	return ports_get(buf, len, "live_ports", live_ports);
 }
 static const struct kernel_param_ops status_ops = { .get = status_get };
@@ -718,7 +720,7 @@ static DECLARE_DELAYED_WORK(host_ready_work, host_ready_raise);
 
 static int relink(unsigned int off_ms)
 {
-	int ret;
+	int ret, i;
 
 	relink_step = "state";
 	if (!retained || stuck || !ehci_valid)
@@ -730,8 +732,19 @@ static int relink(unsigned int off_ms)
 		stuck = true;
 		return -EIO;
 	}
+	/* As AppleUSBHSIC's port off: HOST_READY low, then up to 1 s for the
+	 * baseband to follow with DEVICE_READY, then the PHY off.
+	 */
 	relink_step = "link_down";
 	gpiod_set_raw_value_cansleep(host_ready_d, 0);
+	for (i = 0; i < 200; i++) {
+		if (!(pin(bb.device_ready) & 1))
+			break;
+		usleep_range(5000, 6000);
+	}
+	relink_dr_low_ms = i < 200 ? i * 5 : -1;
+	pr_info(DRV_NAME ": %s: relink %d: HOST_READY low, DEVICE_READY %s\n",
+		bb.name, relink_count + 1, i < 200 ? "followed" : "stayed high for 1 s");
 	writel(readl(phy) | 7, phy);
 	msleep(off_ms);
 	relink_step = "phy";
