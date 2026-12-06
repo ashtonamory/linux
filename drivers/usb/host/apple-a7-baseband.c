@@ -493,33 +493,12 @@ static void power_down(void)
 	retained = false;
 }
 
-static int power_up(void)
+/* The baseband's own power-on: bb_on, the regulator, the radio_on pulse,
+ * and up to 3 s for reset_det.
+ */
+static int radio_power(void)
 {
 	int ret, i;
-
-	power_step = "gate";
-	if (domains_on || pmu_result || pmu_power != N51_PMU_POWER ||
-	    pmu_ldo != N51_PMU_LDO || pin_cfg[0] != N51_HOST_READY ||
-	    !radio_on_released(pin_cfg[2])) {
-		pr_warn(DRV_NAME ": %s differs from the N51 baseline (domains %u, PMU %02x/%02x, HOST_READY %08x, radio_on %08x); writing nothing\n",
-			bb.name, domains_on, pmu_power, pmu_ldo, pin_cfg[0], pin_cfg[2]);
-		return -EPROTO;
-	}
-	phy = ioremap(bb.phy_base, 0x10);
-	ehci = ioremap(bb.ehci_base, 0x10000);
-	if (!phy || !ehci)
-		return -ENOMEM;
-
-	power_step = "device";
-	pdev = platform_device_register_simple(DRV_NAME, -1, NULL, 0);
-	if (IS_ERR(pdev)) {
-		ret = PTR_ERR(pdev);
-		pdev = NULL;
-		return ret;
-	}
-	ret = acquire_pmu() ?: acquire_pins(&pdev->dev);
-	if (ret)
-		return ret;
 
 	/* bb_on, then the regulator iOS's userland turns on for USB. */
 	power_step = "bb_on";
@@ -559,6 +538,65 @@ static int power_up(void)
 	pr_info(DRV_NAME ": %s: baseband %s after %u ms (reset %08x, reset_det %08x, DEVICE_READY %08x)\n",
 		bb.name, alive ? "alive" : "not alive", alive_ms, reset_after,
 		reset_detect_after, device_ready_before);
+	return 0;
+}
+
+static int radio_result = -EAGAIN;
+static void radio_work_fn(struct work_struct *work)
+{
+	radio_result = radio_power();
+}
+static DECLARE_DELAYED_WORK(radio_work, radio_work_fn);
+
+static void hsic_enable(void)
+{
+	if (!hsic_ports_touched) {
+		hsic_ports_before = readl(ehci + EHCI_HSIC_PORTS);
+		hsic_ports_touched = true;
+	}
+	writel(hsic_ports_before | BIT(bb.port - 1), ehci + EHCI_HSIC_PORTS);
+	hsic_ports_after = readl(ehci + EHCI_HSIC_PORTS);
+}
+
+/* As iOS: the HSIC link up and HOST_READY high before the baseband is
+ * powered, so its boot ROM finds a host at once.
+ */
+static bool link_first = true;
+module_param(link_first, bool, 0400);
+
+static int power_up(void)
+{
+	int ret, i;
+
+	power_step = "gate";
+	if (domains_on || pmu_result || pmu_power != N51_PMU_POWER ||
+	    pmu_ldo != N51_PMU_LDO || pin_cfg[0] != N51_HOST_READY ||
+	    !radio_on_released(pin_cfg[2])) {
+		pr_warn(DRV_NAME ": %s differs from the N51 baseline (domains %u, PMU %02x/%02x, HOST_READY %08x, radio_on %08x); writing nothing\n",
+			bb.name, domains_on, pmu_power, pmu_ldo, pin_cfg[0], pin_cfg[2]);
+		return -EPROTO;
+	}
+	phy = ioremap(bb.phy_base, 0x10);
+	ehci = ioremap(bb.ehci_base, 0x10000);
+	if (!phy || !ehci)
+		return -ENOMEM;
+
+	power_step = "device";
+	pdev = platform_device_register_simple(DRV_NAME, -1, NULL, 0);
+	if (IS_ERR(pdev)) {
+		ret = PTR_ERR(pdev);
+		pdev = NULL;
+		return ret;
+	}
+	ret = acquire_pmu() ?: acquire_pins(&pdev->dev);
+	if (ret)
+		return ret;
+
+	if (!link_first) {
+		ret = radio_power();
+		if (ret)
+			return ret;
+	}
 
 	/* The HSIC PHY and EHCI0 power states, through genpd. */
 	power_step = "domains";
@@ -601,6 +639,8 @@ static int power_up(void)
 	if ((ehci_initial[0] & 3) || !(ehci_initial[1] & 0x1000) || ehci_initial[2])
 		return -EBUSY;
 	ehci_valid = true;
+	if (link_first)
+		hsic_enable();
 	ret = hcd_prepare(pdev, ehci);
 	if (ret)
 		return ret;
@@ -611,6 +651,20 @@ static int power_up(void)
 	ret = gpiod_set_raw_value_cansleep(host_ready_d, 1);
 	if (ret)
 		return ret;
+	if (link_first) {
+		/* The baseband powers on while the HCD waits for it. */
+		power_step = "enumerate";
+		schedule_delayed_work(&radio_work, msecs_to_jiffies(100));
+		ret = hcd_enumerate(ehci);
+		flush_delayed_work(&radio_work);
+		pr_info(DRV_NAME ": %s: link first: radio power %d, enumerate %d, DEVICE_READY %u\n",
+			bb.name, radio_result, ret, pin(bb.device_ready) & 1);
+		if (radio_result)
+			return radio_result;
+		if (ret)
+			return ret;
+		goto enumerated;
+	}
 	for (i = 0; i < 100; i++) {
 		if (pin(bb.device_ready) & 1) {
 			device_ready_seen = true;
@@ -627,6 +681,7 @@ static int power_up(void)
 	ret = hcd_enumerate(ehci);
 	if (ret)
 		return ret;
+enumerated:
 	power_step = "enumerated";
 	retained = true;
 	pr_info(DRV_NAME ": %s: baseband %04x:%04x on EHCI0 port %u; kept powered until the module is removed\n",
@@ -683,12 +738,7 @@ static int relink(unsigned int off_ms)
 	phy_start();
 	relink_phy = readl(phy);
 	relink_step = "hsic_ports";
-	if (!hsic_ports_touched) {
-		hsic_ports_before = readl(ehci + EHCI_HSIC_PORTS);
-		hsic_ports_touched = true;
-	}
-	writel(hsic_ports_before | BIT(bb.port - 1), ehci + EHCI_HSIC_PORTS);
-	hsic_ports_after = readl(ehci + EHCI_HSIC_PORTS);
+	hsic_enable();
 	/* iOS raises HOST_READY before it powers the port. */
 	if (!host_ready_delay_ms)
 		host_ready_raise(NULL);
@@ -811,6 +861,7 @@ static void __exit baseband_exit(void)
 {
 	mutex_lock(&relink_lock);
 	cancel_delayed_work_sync(&host_ready_work);
+	cancel_delayed_work_sync(&radio_work);
 	if (retained)
 		power_down();
 	if (stuck)
