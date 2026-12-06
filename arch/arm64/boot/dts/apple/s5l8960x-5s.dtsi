@@ -245,6 +245,35 @@
 		host-ready-gpios = <&pinctrl 166 GPIO_ACTIVE_HIGH>;
 		device-ready-gpios = <&pinctrl 167 GPIO_ACTIVE_HIGH>;
 	};
+
+	/*
+	 * The Qualcomm MDM9615 baseband (cellular and GNSS) on HSIC: the N51
+	 * ADT's /arm-io/usb-complex/usb-ehci0/hsic-baseband (EHCI0 root port 3,
+	 * HSIC PHY at usb-complex +0x50, cfg 0x1f7, HOST_READY GPIO 163,
+	 * DEVICE_READY GPIO 164) and /baseband (compatible baseband,n41):
+	 * bb_on = D2045 GPIO 2, bb_ldo = D2045 GPIO 14, bb_rst = GPIO 10,
+	 * radio_on = GPIO 111, reset_det = GPIO 104. The PHY and port are the
+	 * ones the iPad Air's Wi-Fi radio uses, behind the same HSIC1 PHY power
+	 * state. The modem's firmware is on its own flash. apple-a7-baseband
+	 * owns it.
+	 */
+	baseband@20c000050 {
+		compatible = "apple,s5l8960x-hsic-baseband";
+		reg = <0x2 0x0c000050 0x0 0x10>, <0x2 0x0c200000 0x0 0x10000>;
+		reg-names = "phy", "ehci";
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 163 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_hsic1_phy>;
+		apple,ehci-port = <3>;
+		apple,phy-config = <0x1f7>;
+		apple,pmu-power = <&pmu 2>;
+		apple,pmu-ldo = <&pmu 14>;
+		host-ready-gpios = <&pinctrl 163 GPIO_ACTIVE_HIGH>;
+		device-ready-gpios = <&pinctrl 164 GPIO_ACTIVE_HIGH>;
+		radio-on-gpios = <&pinctrl 111 GPIO_ACTIVE_LOW>;
+		reset-gpios = <&pinctrl 10 GPIO_ACTIVE_LOW>;
+		reset-detect-gpios = <&pinctrl 104 GPIO_ACTIVE_LOW>;
+	};
 };
 
 /*
