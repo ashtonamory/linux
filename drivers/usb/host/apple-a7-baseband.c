@@ -53,6 +53,11 @@
 #define N51_PMU_LDO 0x01		/* bb_ldo: not driven */
 #define N51_HOST_READY 0x00072a02	/* output, low */
 #define N51_RADIO_ON 0x00072a01		/* input, pulled high: released */
+/* The GPIO mode field. Linux releases a line as input with its interrupt off
+ * (7), not mode 0 as iBoot leaves radio_on: both are an input.
+ */
+#define GPIO_MODE GENMASK(3, 1)
+#define GPIO_MODE_INPUT_IRQ_OFF (7 << 1)
 /* The D2045 GPIO word apple-a7-wlan writes to release the 5s Wi-Fi reset:
  * output, high.
  */
@@ -383,6 +388,17 @@ static u32 pin(u32 n)
 	return readl(gpio + n * 4);
 }
 
+/* radio_on as iBoot leaves it or as a power-down released it: an input,
+ * reading high, every other field as measured.
+ */
+static bool radio_on_released(u32 cfg)
+{
+	u32 mode = cfg & GPIO_MODE;
+
+	return (cfg & ~GPIO_MODE) == (N51_RADIO_ON & ~GPIO_MODE) &&
+	       (mode == (N51_RADIO_ON & GPIO_MODE) || mode == GPIO_MODE_INPUT_IRQ_OFF);
+}
+
 /* Undo the power-on in reverse. Anything that cannot be undone safely
  * (a controller that will not halt) is kept until reboot.
  */
@@ -452,7 +468,7 @@ static int power_up(void)
 	power_step = "gate";
 	if (domains_on || pmu_result || pmu_power != N51_PMU_POWER ||
 	    pmu_ldo != N51_PMU_LDO || pin_cfg[0] != N51_HOST_READY ||
-	    pin_cfg[2] != N51_RADIO_ON) {
+	    !radio_on_released(pin_cfg[2])) {
 		pr_warn(DRV_NAME ": %s differs from the N51 baseline (domains %u, PMU %02x/%02x, HOST_READY %08x, radio_on %08x); writing nothing\n",
 			bb.name, domains_on, pmu_power, pmu_ldo, pin_cfg[0], pin_cfg[2]);
 		return -EPROTO;
