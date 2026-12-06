@@ -631,9 +631,29 @@ static int power_up(void)
  * halted and removed, HOST_READY low and the PHY off for off_ms, then the
  * PHY bring-up, HOST_READY, up to 500 ms for DEVICE_READY and a fresh HCD.
  */
+static unsigned int host_ready_delay_ms = 200;
+module_param(host_ready_delay_ms, uint, 0600);
+
+static void host_ready_raise(struct work_struct *work)
+{
+	int i;
+
+	gpiod_set_raw_value_cansleep(host_ready_d, 1);
+	for (i = 0; i < 100; i++) {
+		if (pin(bb.device_ready) & 1)
+			break;
+		usleep_range(5000, 6000);
+	}
+	relink_ready_ms = i * 5;
+	pr_info(DRV_NAME ": %s: relink %d: HOST_READY high, DEVICE_READY %s after %u ms; PHY %08x, port %08x\n",
+		bb.name, relink_count, i < 100 ? "high" : "low", relink_ready_ms,
+		relink_phy, readl(ehci + 0x54 + (bb.port - 1) * 4));
+}
+static DECLARE_DELAYED_WORK(host_ready_work, host_ready_raise);
+
 static int relink(unsigned int off_ms)
 {
-	int ret, i;
+	int ret;
 
 	relink_step = "state";
 	if (!retained || stuck || !ehci_valid)
@@ -652,24 +672,20 @@ static int relink(unsigned int off_ms)
 	relink_step = "phy";
 	phy_start();
 	relink_phy = readl(phy);
-	relink_step = "host_ready";
-	gpiod_set_raw_value_cansleep(host_ready_d, 1);
-	for (i = 0; i < 100; i++) {
-		if (pin(bb.device_ready) & 1)
-			break;
-		usleep_range(5000, 6000);
-	}
-	relink_ready_ms = i * 5;
-	pr_info(DRV_NAME ": %s: relink %d: DEVICE_READY %u before, %s after %u ms; PHY %08x\n",
-		bb.name, relink_count, relink_ready_before, i < 100 ? "high" : "low",
-		relink_ready_ms, relink_phy);
 	relink_step = "hcd_prepare";
 	radio_vid = radio_pid = radio_speed = 0;
 	ret = hcd_prepare(pdev, ehci);
 	if (ret)
 		return ret;
+	/* The baseband signals its HSIC connect when HOST_READY rises, so the
+	 * port must already be powered and watching: HOST_READY goes high from
+	 * a work item once the HCD has started, while hcd_enumerate() waits.
+	 */
 	relink_step = "enumerate";
+	schedule_delayed_work(&host_ready_work, msecs_to_jiffies(host_ready_delay_ms));
 	ret = hcd_enumerate(ehci);
+	cancel_delayed_work_sync(&host_ready_work);
+	gpiod_set_raw_value_cansleep(host_ready_d, 1);
 	relink_step = ret ? "enumerate failed" : "enumerated";
 	pr_info(DRV_NAME ": %s: relink %d: %s %04x:%04x (%d)\n", bb.name,
 		relink_count, relink_step, radio_vid, radio_pid, ret);
@@ -773,6 +789,7 @@ out:
 static void __exit baseband_exit(void)
 {
 	mutex_lock(&relink_lock);
+	cancel_delayed_work_sync(&host_ready_work);
 	if (retained)
 		power_down();
 	if (stuck)
