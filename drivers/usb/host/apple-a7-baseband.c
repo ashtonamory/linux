@@ -132,6 +132,12 @@ static DEFINE_MUTEX(relink_lock);
 static int relink_count, relink_result = -EAGAIN;
 static const char *relink_step = "none";
 static u32 relink_ready_before, relink_ready_ms, relink_phy;
+/* AppleUSBHSIC writes 1 << (port - 1) here for its HSIC ports whenever it
+ * powers the controller (the ADT's hsic-enabled).
+ */
+#define EHCI_HSIC_PORTS 0xb0
+static u32 hsic_ports_before, hsic_ports_after;
+static bool hsic_ports_touched;
 
 static const char *const pin_names[] = {
 	"host-ready", "device-ready", "radio-on", "reset", "reset-detect",
@@ -189,9 +195,10 @@ static int status_get(char *buf, const struct kernel_param *unused)
 			 retained, stuck, pmu_power_after, pmu_ldo_after);
 	len += scnprintf(buf + len, PAGE_SIZE - len,
 			 "relink_count=%d\nrelink_result=%d\nrelink_step=%s\n"
-			 "relink_ready_before=%u\nrelink_ready_ms=%u\nrelink_phy=%08x\n",
+			 "relink_ready_before=%u\nrelink_ready_ms=%u\nrelink_phy=%08x\n"
+			 "hsic_ports=%08x,%08x\n",
 			 relink_count, relink_result, relink_step, relink_ready_before,
-			 relink_ready_ms, relink_phy);
+			 relink_ready_ms, relink_phy, hsic_ports_before, hsic_ports_after);
 	return ports_get(buf, len, "live_ports", live_ports);
 }
 static const struct kernel_param_ops status_ops = { .get = status_get };
@@ -434,6 +441,8 @@ static void power_down(void)
 	}
 	if (host_touched)
 		gpiod_set_raw_value_cansleep(host_ready_d, 0);
+	if (hsic_ports_touched)
+		writel(hsic_ports_before, ehci + EHCI_HSIC_PORTS);
 	if (phy_touched) {
 		writel(phy_cfg_before, phy + 8);
 		writel(phy_control_before, phy);
@@ -631,7 +640,8 @@ static int power_up(void)
  * halted and removed, HOST_READY low and the PHY off for off_ms, then the
  * PHY bring-up, HOST_READY, up to 500 ms for DEVICE_READY and a fresh HCD.
  */
-static unsigned int host_ready_delay_ms = 200;
+/* 0: HOST_READY before the HCD starts, as iOS; else that long after. */
+static unsigned int host_ready_delay_ms;
 module_param(host_ready_delay_ms, uint, 0600);
 
 static void host_ready_raise(struct work_struct *work)
@@ -672,6 +682,16 @@ static int relink(unsigned int off_ms)
 	relink_step = "phy";
 	phy_start();
 	relink_phy = readl(phy);
+	relink_step = "hsic_ports";
+	if (!hsic_ports_touched) {
+		hsic_ports_before = readl(ehci + EHCI_HSIC_PORTS);
+		hsic_ports_touched = true;
+	}
+	writel(hsic_ports_before | BIT(bb.port - 1), ehci + EHCI_HSIC_PORTS);
+	hsic_ports_after = readl(ehci + EHCI_HSIC_PORTS);
+	/* iOS raises HOST_READY before it powers the port. */
+	if (!host_ready_delay_ms)
+		host_ready_raise(NULL);
 	relink_step = "hcd_prepare";
 	radio_vid = radio_pid = radio_speed = 0;
 	ret = hcd_prepare(pdev, ehci);
@@ -682,7 +702,8 @@ static int relink(unsigned int off_ms)
 	 * a work item once the HCD has started, while hcd_enumerate() waits.
 	 */
 	relink_step = "enumerate";
-	schedule_delayed_work(&host_ready_work, msecs_to_jiffies(host_ready_delay_ms));
+	if (host_ready_delay_ms)
+		schedule_delayed_work(&host_ready_work, msecs_to_jiffies(host_ready_delay_ms));
 	ret = hcd_enumerate(ehci);
 	cancel_delayed_work_sync(&host_ready_work);
 	gpiod_set_raw_value_cansleep(host_ready_d, 1);
